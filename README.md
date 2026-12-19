@@ -26,9 +26,15 @@ Windows 下的独立 SQLite 文件位于 `%APPDATA%/com.mindmap.app.v2/plugin-da
 
 ```js
 const database = window.__KM_PLUGIN_API__.database;
-const { revision, value } = await database.read();
-// 初次读取返回 { revision: 0, value: null }。value 是插件自己编码的字符串。
+const { revision, value, writable, writeBlockedMessage } = await database.read();
+// 初次读取返回 { revision: 0, value: null, writable, ... }。value 是插件自己编码的字符串。
+// writable 仅用于前端辅助提示与置灰，最终权限由 KyMind 原生层在每次 commit 时强制校验。
 const newRevision = await database.commit(revision, encodedValue);
 ```
+
+## 插件通行证与到期只读
+
+- **有效期内**：可创建密码库、新增/修改/删除账号、修改主密码、从加密备份恢复、检查更新与下载更新。
+- **到期后（只读）**：永久保留打开插件、输入主密码解锁、搜索、查看、显示/复制密码以及查看/复制加密备份的能力；所有写入操作（建库、增删改、改主密码、恢复备份）以及检查/下载更新均由 KyMind 原生层拒绝并返回「当前插件通行证已过期，不能使用该功能，请续费。」，不会修改已有密文或修订号。续费后同一数据库可直接恢复编辑。
 
 宿主从调用方 iframe 识别插件身份，原生侧核对调用窗口、插件身份、启用状态和权限，按插件 key 选择独立文件。当前接口每库保存一份最大 4 MiB 的文档，提交时通过一条 SQLite 写语句检查版本；并发冲突会拒绝覆盖。遇到冲突先锁定并重新打开，读取最新数据再编辑。这个接口适合小型插件数据。需要保密的插件须在跨越 SDK 边界前加密。普通插件仍可使用原有 `storage:plugin` 保存设置。

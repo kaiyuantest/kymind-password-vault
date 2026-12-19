@@ -22,6 +22,7 @@
     button.primary{background:#215f4c;color:white;border-color:#215f4c}button.danger{color:#9d3427}
     button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid #64a993}button:disabled{opacity:.6}
     small,.muted{color:#50645b}article strong,article span{overflow-wrap:anywhere;display:block}
+    .readonly-banner{background:#fff6e8;border:1px solid #e6c48c;color:#7a4b12;border-radius:10px;padding:12px 14px;margin:0 0 14px;font-size:14px}
     #notice{min-height:1.5em;color:#884326;margin-top:12px}fieldset{border:0;padding:0;margin:0;min-width:0}
   `;
   document.head.append(style);
@@ -47,6 +48,16 @@
     view.innerHTML = markup; // Only fixed templates. User fields are assigned with value/textContent.
     notice.textContent = '';
   }
+  const canWrite = () => snapshot?.writable !== false;
+  const blockedMessage = () => snapshot?.writeBlockedMessage || '当前插件通行证已过期，不能使用该功能，请续费。';
+  function showReadonlyBanner(parent) {
+    if (canWrite()) return;
+    const banner = document.createElement('p');
+    banner.className = 'readonly-banner';
+    banner.setAttribute('role', 'status');
+    banner.textContent = `${blockedMessage()} 当前处于只读模式，可继续查看、搜索、复制已有账号密码及加密备份。`;
+    parent.prepend(banner);
+  }
   function touch() {
     clearTimeout(idleTimer);
     if (session || view.querySelector('input[type=password]')) idleTimer = setTimeout(lock, idleMs);
@@ -54,12 +65,26 @@
   function lock() {
     epoch++;
     session = null;
+    snapshot = null;
     clearTimeout(idleTimer);
+    view.disabled = false;
     page('<section class="card narrow"><h1>密码库已锁定</h1><button id="again" class="primary">打开密码库</button></section>');
     click('again', () => run(load));
   }
   window.addEventListener('message', e => {
-    if (e.source === parent && e.data?.__kmPluginPanelClosed) lock();
+    if (e.source !== parent) return;
+    if (e.data?.__kmPluginPanelClosed || e.data?.__kmVaultAction === 'quick-lock') {
+      lock();
+    } else if (e.data?.__kmVaultAction === 'quick-search') {
+      if (session) {
+        if (!el('search')) list();
+        el('search')?.focus?.();
+      } else if (el('master')) {
+        el('master').focus?.();
+      } else if (!busy) {
+        void run(load);
+      }
+    }
   });
   document.addEventListener('visibilitychange', () => { if (document.hidden) lock(); });
   for (const event of ['pointerdown', 'keydown', 'input']) document.addEventListener(event, touch);
@@ -71,7 +96,10 @@
     notice.textContent = '';
     try { await callback(ticket); }
     catch (error) { if (ticket === epoch) notice.textContent = error.message || String(error); }
-    finally { busy = false; view.disabled = false; }
+    finally {
+      busy = false;
+      view.disabled = false;
+    }
   }
   function check(ticket) {
     if (ticket !== epoch) throw new Error('密码库已锁定');
@@ -114,7 +142,7 @@
     check(ticket);
     const revision = await db.commit(snapshot.revision, value);
     check(ticket);
-    snapshot = { revision, value };
+    snapshot = { ...snapshot, revision, value };
     session = next;
     list();
     touch();
@@ -141,9 +169,15 @@
       <div class="row"><button class="primary">${create ? '创建密码库' : '解锁'}</button>
       ${create ? '<button type="button" id="restore">恢复加密备份</button>' : ''}</div></form></section>`);
     if (create) click('restore', restore);
+    showReadonlyBanner(view.querySelector('section'));
+    if (create && !canWrite()) {
+      view.querySelector('button.primary').disabled = true;
+      el('restore').disabled = true;
+    }
     formAction(async ticket => {
       const password = el('master').value;
       if (create) {
+        if (!canWrite()) throw new Error(blockedMessage());
         validateNew(password, el('confirm').value);
         const salt = crypto.getRandomValues(new Uint8Array(16));
         await save(ticket, { entries: [], salt, key: await derive(password, salt) });
@@ -163,7 +197,12 @@
       <button id="backup">加密备份</button><button id="change">修改主密码</button><button id="lock">锁定</button></div></header>
       <div class="card"><label>搜索网站、账号或备注<input id="search" type="search"></label>
       <button id="add" class="primary">新增账号</button></div><section id="items"></section>`);
+    showReadonlyBanner(view);
     click('lock', lock); click('backup', backup); click('change', change); click('add', () => edit(null));
+    if (!canWrite()) {
+      el('add').disabled = true;
+      el('change').disabled = true;
+    }
     function render() {
       const q = el('search').value.trim().toLowerCase();
       const items = el('items'); items.replaceChildren();
@@ -171,10 +210,12 @@
         if (![entry.site, entry.account, entry.notes].some(text => text.toLowerCase().includes(q))) continue;
         const row = document.createElement('article');
         row.className = 'row bar';
-        row.innerHTML = '<div><strong></strong><span></span></div><button>查看 / 编辑</button>';
+        row.innerHTML = '<div><strong></strong><span></span></div><button></button>';
         row.querySelector('strong').textContent = entry.site;
         row.querySelector('span').textContent = entry.account;
-        row.querySelector('button').onclick = () => edit(entry);
+        const openBtn = row.querySelector('button');
+        openBtn.textContent = canWrite() ? '查看 / 编辑' : '查看';
+        openBtn.onclick = () => edit(entry);
         items.append(row);
       }
       if (!items.childElementCount) items.textContent = q ? '没有匹配的账号。' : '还没有账号。';
@@ -182,26 +223,57 @@
     el('search').oninput = render; render();
   }
   function edit(entry) {
-    page(`<section class="card"><h1>${entry ? '编辑账号' : '新增账号'}</h1><form>
+    const readOnly = !canWrite();
+    page(`<section class="card"><h1>${readOnly ? '查看账号' : (entry ? '编辑账号' : '新增账号')}</h1><form>
       <label>网站或应用<input id="site" required maxlength="500"></label><label>账号<input id="account" maxlength="1000" autocomplete="off"></label>
       <label>密码<input id="password" type="password" required autocomplete="off"></label>
       <div class="row"><button id="show" type="button">显示密码</button><button type="button" id="copy">复制密码</button></div>
+      <div id="copy-confirm" class="card" hidden role="alertdialog" aria-label="敏感复制风险确认">
+        <p class="muted">浏览器沙箱无法为此次复制附带 Windows 敏感防采集标记，明文密码可能被已开启的剪贴板记录器读取。请先暂停剪贴板记录后再继续。</p>
+        <div class="row"><button type="button" id="copy-confirm-yes" class="danger">确认仍要复制</button><button type="button" id="copy-confirm-cancel">取消</button></div>
+      </div>
       <label>备注<textarea id="notes" maxlength="12000"></textarea></label><div class="row">
       <button class="primary">保存</button><button id="back" type="button">返回</button>
       ${entry ? '<button id="delete" type="button" class="danger">删除账号</button>' : ''}</div></form></section>`);
-    for (const id of ['site','account','password','notes']) el(id).value = entry?.[id] || '';
-    click('back', list);
+    showReadonlyBanner(view.querySelector('section'));
+    for (const id of ['site','account','password','notes']) {
+      el(id).value = entry?.[id] || '';
+      if (readOnly) el(id).readOnly = true;
+    }
+    if (readOnly) {
+      view.querySelector('button.primary').disabled = true;
+      if (entry) el('delete').disabled = true;
+    }
+    const copyConfirm = el('copy-confirm');
+    const hideCopyConfirm = () => { if (copyConfirm) copyConfirm.hidden = true; };
+    click('back', () => { hideCopyConfirm(); list(); });
     click('show', () => {
       const show = el('password').type === 'password';
       el('password').type = show ? 'text' : 'password';
       el('show').textContent = show ? '隐藏密码' : '显示密码';
     });
-    click('copy', () => copyValue(el('password').value));
+    // Browser sandbox cannot attach Windows sensitive clipboard exclusion markers
+    // atomically. Require explicit in-page confirmation before copying plaintext;
+    // cancel or lock clears the prompt without touching the clipboard.
+    click('copy', () => {
+      if (copyConfirm) copyConfirm.hidden = false;
+      notice.textContent = '请先确认风险提示，未确认前不会复制密码。';
+    });
+    click('copy-confirm-cancel', () => {
+      hideCopyConfirm();
+      notice.textContent = '已取消复制。';
+    });
+    click('copy-confirm-yes', () => {
+      hideCopyConfirm();
+      copyValue(el('password').value, true);
+    });
     if (entry) click('delete', () => {
+      if (!canWrite()) { notice.textContent = blockedMessage(); return; }
       el('delete').textContent = '确认删除这条账号';
       click('delete', () => run(ticket => save(ticket, { ...session, entries: session.entries.filter(e => e.id !== entry.id) })));
     });
     formAction(async ticket => {
+      if (!canWrite()) throw new Error(blockedMessage());
       const record = { id: entry?.id || crypto.randomUUID(), site: el('site').value.trim(), account: el('account').value,
         password: el('password').value, notes: el('notes').value };
       if (!record.site) throw new Error('请填写网站或应用名称。');
@@ -209,27 +281,39 @@
       await save(ticket, { ...session, entries });
     });
   }
-  function copyValue(value) {
+  function copyValue(value, isSecret) {
     const temp = document.createElement('textarea');
     temp.style.cssText = 'position:fixed;left:-9999px';
     temp.value = value; document.body.append(temp); temp.select();
-    try { notice.textContent = document.execCommand('copy') ? '已复制到系统剪贴板。' : '复制不可用，请显示并手动复制。'; }
+    try {
+      const ok = document.execCommand('copy');
+      notice.textContent = ok
+        ? (isSecret
+          ? '已复制到系统剪贴板（浏览器沙箱无法附带 Windows 敏感防采集标记，请先暂停剪贴板记录）。'
+          : '已复制到系统剪贴板。')
+        : '复制不可用，请显示并手动复制。';
+    }
     finally { temp.value = ''; temp.remove(); }
   }
   function backup() {
     page(`<section class="card"><h1>加密备份</h1><p>将整段备份保存到自己的文件。恢复时需要备份当天的主密码。</p>
       <label>加密备份文本<textarea id="data" readonly></textarea></label><div class="row">
       <button id="copy">复制备份</button><button id="restore">从备份恢复</button><button id="back">返回</button></div></section>`);
+    showReadonlyBanner(view.querySelector('section'));
     el('data').value = snapshot.value;
-    click('copy', () => copyValue(snapshot.value)); click('restore', restore); click('back', list);
+    if (!canWrite()) el('restore').disabled = true;
+    click('copy', () => copyValue(snapshot.value, false)); click('restore', restore); click('back', list);
   }
   function restore() {
     page(`<section class="card"><h1>恢复加密备份</h1><form><label>备份文本<textarea id="data" required maxlength="4194304"></textarea></label>
       <label>备份的主密码<input id="backupPw" type="password" autocomplete="off" required></label>
       <p>${session ? '恢复将替换本库全部账号，继续使用当前主密码。' : '恢复后使用这份备份的主密码解锁。'}</p>
       <div class="row"><button class="primary">确认恢复</button><button type="button" id="back">取消</button></div></form></section>`);
+    showReadonlyBanner(view.querySelector('section'));
+    if (!canWrite()) view.querySelector('button.primary').disabled = true;
     click('back', session ? list : () => run(load));
     formAction(async ticket => {
+      if (!canWrite()) throw new Error(blockedMessage());
       const other = await decrypt(el('data').value.trim(), el('backupPw').value);
       check(ticket);
       await save(ticket, { ...(session || other), entries: other.entries });
@@ -240,8 +324,11 @@
       <label>新主密码<input id="next" type="password" required autocomplete="off"></label>
       <label>确认新主密码<input id="confirm" type="password" required autocomplete="off"></label>
       <div class="row"><button class="primary">保存新主密码</button><button id="back" type="button">取消</button></div></form></section>`);
+    showReadonlyBanner(view.querySelector('section'));
+    if (!canWrite()) view.querySelector('button.primary').disabled = true;
     click('back', list);
     formAction(async ticket => {
+      if (!canWrite()) throw new Error(blockedMessage());
       const password = el('next').value;
       validateNew(password, el('confirm').value);
       await decrypt(snapshot.value, el('old').value); check(ticket);
